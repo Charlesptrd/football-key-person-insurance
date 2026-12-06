@@ -60,6 +60,10 @@ LIENS = [
     ("player_teammates_played_with", ["player_id"], "player_profiles", ["player_id"]),
     ("player_teammates_played_with", ["teammate_player_id"], "player_profiles", ["player_id"]),
     ("perimetre", ["player_id"], "player_profiles", ["player_id"]),
+    ("perimetre", ["player_id", "season_name", "team_id", "competition_id"], "player_performances", ["player_id", "season_name", "team_id", "competition_id"]),
+    ("player_performances", ["player_id", "season_name"], "perimetre", ["player_id", "season_name"]),
+    ("player_market_value", ["player_id"], "perimetre", ["player_id"]),
+    ("transfer_history", ["player_id"], "perimetre", ["player_id"]),
     ("player_performances", ["team_id"], "team_details", ["club_id"]),
     ("transfer_history", ["from_team_id"], "team_details", ["club_id"]),
     ("transfer_history", ["to_team_id"], "team_details", ["club_id"]),
@@ -70,11 +74,14 @@ LIENS = [
     ("base", ["player_id"], "player_profiles", ["player_id"]),
     ("base", ["team_id"], "team_details", ["club_id"]),
     ("base", ["player_id", "season_name"], "player_performances", ["player_id", "season_name"]),
+    ("base", ["player_id", "date_valeur_debut"], "player_market_value", ["player_id", "date_valeur"]),
+    ("base", ["player_id", "date_dernier_transfert"], "transfer_history", ["player_id", "transfer_date"]),
 ]
 
 
-def _stats_table(nom, df, cle, colonnes_perf=()):
+def _stats_table(nom, df, cle, sources_colonnes=None):
     n = len(df)
+    sources_colonnes = sources_colonnes or {}
     colonnes = []
     for c in df.columns:
         s = df[c]
@@ -83,7 +90,7 @@ def _stats_table(nom, df, cle, colonnes_perf=()):
             "nom": str(c), "type": str(s.dtype),
             "manquants": manq, "manquants_pct": round(manq / n * 100, 2) if n else 0.0,
             "uniques": int(s.nunique(dropna=True)),
-            "source": "performances" if c in colonnes_perf else None,
+            "source": sources_colonnes.get(c),
         })
     cle_ok = [c for c in (cle or []) if c in df.columns]
     return {
@@ -115,12 +122,41 @@ def _couverture(enfant, cols_e, parent, cols_p):
     }
 
 
+def _sources_colonnes_base(etude, colonnes_perf=None):
+    sources = {}
+    if colonnes_perf is None:
+        from .performances import agreger_performances
+        colonnes_perf = set(agreger_performances(etude["player_performances"]).columns) - {"player_id", "season_name"}
+        colonnes_perf |= {"nb_clubs_saison"}
+    for c in colonnes_perf:
+        sources[c] = "performances"
+
+    from .valeurs import COLONNES_VALEURS
+    for c in COLONNES_VALEURS:
+        sources[c] = "valeurs"
+
+    from .transferts import COLONNES_TRANSFERTS
+    for c in COLONNES_TRANSFERTS:
+        sources[c] = "transferts"
+
+    from .blessures import NOMS_COURTS_CATEGORIES
+    cols_blessures = (
+        ["nb_blessures_cumul", "jours_absence_cumul", "nb_blessures_12m",
+         "jours_depuis_derniere", "blesse_au_debut"]
+        + [f"nb_{nom}_cumul" for nom in NOMS_COURTS_CATEGORIES.values()]
+    )
+    for c in cols_blessures:
+        sources[c] = "blessures"
+    return sources
+
+
 def calculer_plan(etude, base, colonnes_perf=()):
     tables = {nom: df for nom, df in etude.items() if isinstance(df, pd.DataFrame)}
     tables["base"] = base
     nb_championnats = (int(tables["perimetre"]["competition_id"].nunique())
                        if "perimetre" in tables and "competition_id" in tables["perimetre"].columns else None)
-    stats = [_stats_table(nom, df, CLES.get(nom), colonnes_perf if nom == "base" else ())
+    sources_base = colonnes_perf if isinstance(colonnes_perf, dict) else {c: "performances" for c in colonnes_perf}
+    stats = [_stats_table(nom, df, CLES.get(nom), sources_base if nom == "base" else None)
              for nom, df in tables.items()]
     if nb_championnats is not None:
         for s in stats:
@@ -141,11 +177,8 @@ def calculer_plan(etude, base, colonnes_perf=()):
 
 def generer_plan_base(etude, base, chemin="plan_base.html", colonnes_perf=None):
     """Calcule les statistiques et écrit la page HTML. Renvoie le dictionnaire des statistiques."""
-    if colonnes_perf is None:   # colonnes de base issues de l'agrégation des performances
-        from .performances import agreger_performances
-        colonnes_perf = set(agreger_performances(etude["player_performances"]).columns) - {"player_id", "season_name"}
-        colonnes_perf |= {"nb_clubs_saison"}
-    plan = calculer_plan(etude, base, colonnes_perf)
+    sources_base = _sources_colonnes_base(etude, colonnes_perf)
+    plan = calculer_plan(etude, base, sources_base)
     donnees = json.dumps(plan, ensure_ascii=False, default=str).replace("</", "<\\/")
     html = (Path(__file__).parent / "plan_base_template.html").read_text(encoding="utf-8")
     chemin = Path(chemin)
