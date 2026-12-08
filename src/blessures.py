@@ -127,6 +127,76 @@ def ajouter_categories_blessures(injuries, col="injury_reason"):
 
 
 # -----------------------------------------------------------------------------
+# Correction des saisons (season_name incohérente avec from_date)
+# -----------------------------------------------------------------------------
+
+AGE_MIN_BLESSURE = 15   # en dessous, la date de blessure est jugée impossible
+
+
+def _annee_debut_saison(season_name):
+    """'21/22' -> 2021 ; '99/00' -> 1999."""
+    yy = pd.to_numeric(season_name.astype("string").str[:2], errors="coerce")
+    return yy.where(yy < 50, yy + 1900).where(yy >= 50, yy + 2000)
+
+
+def _saison_depuis_date(dates):
+    """Saison juillet -> juin au format 'YY/YY' (convention de demi_saisons.py)."""
+    annee = dates.dt.year - (dates.dt.month < 7).astype(int)
+    res = pd.Series(pd.NA, index=dates.index, dtype="string")
+    ok = dates.notna()
+    res[ok] = [f"{a % 100:02d}/{(a + 1) % 100:02d}" for a in annee[ok].astype(int)]
+    return res
+
+
+def corriger_saisons(injuries, profiles=None, age_min=AGE_MIN_BLESSURE):
+    """Remet season_name en cohérence avec from_date.
+
+    1. Dates impossibles (joueur de moins de `age_min` ans à la date de blessure, d'après
+       `profiles.date_of_birth`) : c'est l'année de from_date qui est fausse, pas la saison.
+       from_date et end_date sont décalées du nombre d'années qui les ramène dans season_name
+       (ex. David Strelec, né en 2001 : 2010-06-08 codé 18/19 -> 2019-06-08).
+    2. Saison recalculée depuis from_date (juillet -> juin) pour toutes les autres lignes :
+       - écart d'une saison : surtout juin-juillet (blessure de fin de saison / pré-saison) ;
+       - écart de 2 saisons ou plus : saisie rétrospective sur Transfermarkt (season_name
+         laissée sur la saison de saisie, ex. Shevchenko 1996 codé 21/22).
+    Les lignes sans from_date gardent leur season_name.
+
+    Colonnes ajoutées : season_name_origine, type_correction_saison
+    ('date corrigée', 'écart 1 saison', 'écart ≥ 2 saisons' ou manquant).
+    """
+    df = injuries.drop(columns=["season_name_origine", "type_correction_saison"], errors="ignore").copy()
+    df["season_name_origine"] = df["season_name"]
+    df["type_correction_saison"] = pd.Series(pd.NA, index=df.index, dtype="string")
+
+    debut = pd.to_datetime(df["from_date"], errors="coerce")
+    fin = pd.to_datetime(df["end_date"], errors="coerce")
+
+    # 1. Dates impossibles : on décale l'année pour retomber dans season_name
+    if profiles is not None:
+        naissance = df["player_id"].map(profiles.drop_duplicates("player_id").set_index("player_id")["date_of_birth"])
+        trop_jeune = ((debut - pd.to_datetime(naissance)).dt.days / 365.25) < age_min
+        decalage = (_annee_debut_saison(df["season_name"]) - _annee_debut_saison(_saison_depuis_date(debut)))
+        a_decaler = trop_jeune & decalage.notna() & decalage.ne(0)
+        for i in df.index[a_decaler]:
+            duree = fin[i] - debut[i]                       # durée conservée à l'identique
+            debut[i] = debut[i] + pd.DateOffset(years=int(decalage[i]))
+            if pd.notna(fin[i]):
+                fin[i] = debut[i] + duree
+        df.loc[a_decaler, "from_date"] = debut[a_decaler].dt.strftime("%Y-%m-%d")
+        df.loc[a_decaler & fin.notna(), "end_date"] = fin[a_decaler & fin.notna()].dt.strftime("%Y-%m-%d")
+        df.loc[a_decaler, "type_correction_saison"] = "date corrigée"
+
+    # 2. Saison recalculée depuis from_date
+    saison_date = _saison_depuis_date(debut)
+    ecart = (_annee_debut_saison(df["season_name"]) - _annee_debut_saison(saison_date)).abs()
+    a_corriger = saison_date.notna() & ecart.gt(0) & df["type_correction_saison"].isna()
+    df.loc[a_corriger & ecart.eq(1), "type_correction_saison"] = "écart 1 saison"
+    df.loc[a_corriger & ecart.ge(2), "type_correction_saison"] = "écart ≥ 2 saisons"
+    df.loc[saison_date.notna(), "season_name"] = saison_date[saison_date.notna()]
+    return df
+
+
+# -----------------------------------------------------------------------------
 # Durées d'indisponibilité et dates de fin manquantes
 # -----------------------------------------------------------------------------
 
@@ -298,3 +368,134 @@ def construire_historique_blessures(demi_saisons, blessures,
     compteurs = ["nb_blessures_cumul", "jours_absence_cumul", "nb_blessures_12m"] + list(par_cat.columns)
     base[compteurs] = base[compteurs].fillna(0).astype(int)
     return base.reset_index(drop=True)
+
+
+# -----------------------------------------------------------------------------
+# Rattachement des blessures à leur demi-saison d'entrée (étape 2)
+# -----------------------------------------------------------------------------
+
+COLONNES_RATTACHEMENT_INJURIES = [
+    "debut_demi_saison",
+    "season_name_base",
+    "moitie_demi_saison",
+    "dans_base",
+]
+
+COLONNES_BLESSURES_DEMI_SAISON = [
+    "nb_blessures_demi_saison",
+    "a_eu_blessure_demi_saison",
+    "jours_blessures_demi_saison",
+    "duree_max_blessure_demi_saison",
+    "matchs_manques_demi_saison",
+    "a_eu_blessure_en_cours_demi_saison",
+    "categorie_blessure_principale_demi_saison",
+]
+
+
+def rattacher_demi_saisons(injuries, base):
+    """Rattache chaque blessure à la demi-saison de `base` contenant sa date d'entrée.
+
+    Règle (validée) : une blessure à cheval sur plusieurs demi-saisons est rattachée
+    uniquement à la demi-saison dans laquelle le joueur entre en blessure
+    (`debut <= debut_blessure <= fin`).
+
+    Ce rattachement par dates résout automatiquement le cas MLS (`season_name_base`
+    au format année civile) tout en conservant les blessures hors `base`
+    (`dans_base = False`, utiles pour l'historique).
+    """
+    res = injuries.drop(columns=COLONNES_RATTACHEMENT_INJURIES, errors="ignore").copy()
+    res["_idx"] = res.index
+
+    fenetres = base[["player_id", "debut", "fin", "season_name", "moitie"]].copy()
+    paires = res.loc[res["debut_blessure"].notna(), ["_idx", "player_id", "debut_blessure"]].merge(
+        fenetres, on="player_id", how="inner"
+    )
+    match = paires.loc[
+        (paires["debut_blessure"] >= paires["debut"])
+        & (paires["debut_blessure"] <= paires["fin"])
+    ]
+    assert not match.duplicated("_idx").any(), "une blessure correspond à plusieurs demi-saisons"
+
+    corresp = match.set_index("_idx")[["debut", "season_name", "moitie"]].rename(
+        columns={
+            "debut": "debut_demi_saison",
+            "season_name": "season_name_base",
+            "moitie": "moitie_demi_saison",
+        }
+    )
+    res = res.join(corresp, on="_idx").drop(columns="_idx")
+    res["moitie_demi_saison"] = res["moitie_demi_saison"].astype("Int64")
+    res["dans_base"] = res["debut_demi_saison"].notna()
+
+    assert len(res) == len(injuries)
+    return res
+
+
+def ajouter_blessures_demi_saison(base, blessures, categories_exclues=CATEGORIES_HORS_CUMUL):
+    """Agrège dans `base` les blessures physiques entrées pendant chaque demi-saison.
+
+    Règle (validée) : une blessure est rattachée à la demi-saison contenant sa date
+    d'entrée (`debut <= debut_blessure <= fin`). Strictement disjoint de l'historique
+    passé (`debut_blessure < debut`).
+
+    Variables ajoutées à `base` :
+    - nb_blessures_demi_saison                  : nombre de blessures physiques entrées ;
+    - a_eu_blessure_demi_saison                 : au moins une blessure entrée (bool) ;
+    - jours_blessures_demi_saison               : somme des days_missed de ces blessures ;
+    - duree_max_blessure_demi_saison            : durée max (pour définir la blessure grave) ;
+    - matchs_manques_demi_saison                : somme des games_missed de ces blessures ;
+    - a_eu_blessure_en_cours_demi_saison        : au moins une blessure en cours à l'extraction ;
+    - categorie_blessure_principale_demi_saison : catégorie de la blessure la plus longue.
+    """
+    res = base.drop(columns=COLONNES_BLESSURES_DEMI_SAISON, errors="ignore").copy()
+    res["_idx"] = res.index
+
+    b = blessures.loc[
+        blessures["debut_blessure"].notna()
+        & ~blessures["injury_category"].isin(categories_exclues),
+        ["player_id", "debut_blessure", "days_missed", "games_missed",
+         "blessure_en_cours", "injury_category"],
+    ]
+
+    paires = res[["_idx", "player_id", "debut", "fin"]].merge(b, on="player_id", how="inner")
+    dans_ds = paires.loc[
+        (paires["debut_blessure"] >= paires["debut"])
+        & (paires["debut_blessure"] <= paires["fin"])
+    ]
+
+    g = dans_ds.groupby("_idx")
+    principale = (
+        dans_ds.sort_values(["_idx", "days_missed", "debut_blessure"], ascending=[True, False, True])
+        .drop_duplicates("_idx")
+        .set_index("_idx")["injury_category"]
+    )
+    agreg = pd.DataFrame({
+        "nb_blessures_demi_saison": g.size(),
+        "jours_blessures_demi_saison": g["days_missed"].sum(),
+        "duree_max_blessure_demi_saison": g["days_missed"].max(),
+        "matchs_manques_demi_saison": g["games_missed"].sum(),
+        "a_eu_blessure_en_cours_demi_saison": g["blessure_en_cours"].any(),
+        "categorie_blessure_principale_demi_saison": principale,
+    })
+
+    res = res.join(agreg, on="_idx").drop(columns="_idx")
+    for col in (
+        "nb_blessures_demi_saison",
+        "jours_blessures_demi_saison",
+        "duree_max_blessure_demi_saison",
+        "matchs_manques_demi_saison",
+    ):
+        res[col] = res[col].fillna(0).astype(int)
+    res["a_eu_blessure_demi_saison"] = res["nb_blessures_demi_saison"].gt(0)
+    res["a_eu_blessure_en_cours_demi_saison"] = res["a_eu_blessure_en_cours_demi_saison"].fillna(False).astype(bool)
+    res["categorie_blessure_principale_demi_saison"] = res["categorie_blessure_principale_demi_saison"].astype("category")
+
+    # Réordonner pour regrouper les colonnes ajoutées à la fin
+    autres = [c for c in res.columns if c not in COLONNES_BLESSURES_DEMI_SAISON]
+    res = res[autres + COLONNES_BLESSURES_DEMI_SAISON]
+
+    assert len(res) == len(base)
+    assert res["nb_blessures_demi_saison"].ge(0).all()
+    assert res["duree_max_blessure_demi_saison"].le(res["jours_blessures_demi_saison"]).all()
+    assert (res["categorie_blessure_principale_demi_saison"].notna() == res["a_eu_blessure_demi_saison"]).all()
+    return res.reset_index(drop=True)
