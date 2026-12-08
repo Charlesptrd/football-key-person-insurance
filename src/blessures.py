@@ -164,7 +164,10 @@ def corriger_saisons(injuries, profiles=None, age_min=AGE_MIN_BLESSURE):
     Colonnes ajoutées : season_name_origine, type_correction_saison
     ('date corrigée', 'écart 1 saison', 'écart ≥ 2 saisons' ou manquant).
     """
-    df = injuries.drop(columns=["season_name_origine", "type_correction_saison"], errors="ignore").copy()
+    if "season_name_origine" in injuries.columns and "type_correction_saison" in injuries.columns:
+        return injuries.copy()
+
+    df = injuries.copy()
     df["season_name_origine"] = df["season_name"]
     df["type_correction_saison"] = pd.Series(pd.NA, index=df.index, dtype="string")
 
