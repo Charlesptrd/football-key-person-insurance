@@ -261,26 +261,26 @@ NOMS_COURTS_CATEGORIES = {
 }
 
 
-def _fusionner_intervalles(blessures):
-    """Fusionne les périodes d'absence qui se chevauchent (ou se suivent) par joueur.
+def _fusionner_intervalles(blessures, groupe="player_id"):
+    """Fusionne les périodes d'absence qui se chevauchent (ou se suivent) par `groupe`.
 
-    Utilisé uniquement pour `jours_absence_cumul` afin de ne compter chaque jour
-    calendaire d'absence qu'une seule fois (sans modifier `nb_blessures_cumul`).
+    Permet de ne compter chaque jour calendaire d'absence qu'une seule fois
+    (sans modifier les compteurs du nombre de blessures).
     """
     t = (
-        blessures[["player_id", "debut_blessure", "fin_blessure"]]
+        blessures[[groupe, "debut_blessure", "fin_blessure"]]
         .dropna()
-        .sort_values(["player_id", "debut_blessure", "fin_blessure"])
+        .sort_values([groupe, "debut_blessure", "fin_blessure"])
         .reset_index(drop=True)
     )
     if t.empty:
-        return pd.DataFrame(columns=["player_id", "debut_bloc", "fin_bloc"])
-    t["fin_cummax"] = t.groupby("player_id", sort=False)["fin_blessure"].cummax()
-    fin_prec = t.groupby("player_id", sort=False)["fin_cummax"].shift()
+        return pd.DataFrame(columns=[groupe, "debut_bloc", "fin_bloc"])
+    t["fin_cummax"] = t.groupby(groupe, sort=False)["fin_blessure"].cummax()
+    fin_prec = t.groupby(groupe, sort=False)["fin_cummax"].shift()
     nouveau_bloc = fin_prec.isna() | (t["debut_blessure"] > fin_prec + pd.Timedelta(days=1))
     t["bloc"] = nouveau_bloc.cumsum()
     return (
-        t.groupby(["player_id", "bloc"], sort=False, as_index=False)
+        t.groupby([groupe, "bloc"], sort=False, as_index=False)
         .agg(debut_bloc=("debut_blessure", "min"), fin_bloc=("fin_blessure", "max"))
         .drop(columns="bloc")
     )
@@ -444,7 +444,8 @@ def ajouter_blessures_demi_saison(base, blessures, categories_exclues=CATEGORIES
     Variables ajoutées à `base` :
     - nb_blessures_demi_saison                  : nombre de blessures physiques entrées ;
     - a_eu_blessure_demi_saison                 : au moins une blessure entrée (bool) ;
-    - jours_blessures_demi_saison               : somme des days_missed de ces blessures ;
+    - jours_blessures_demi_saison               : jours calendaires distincts de ces blessures
+                                                  (durée totale, sans double comptage si chevauchement) ;
     - duree_max_blessure_demi_saison            : durée max (pour définir la blessure grave) ;
     - matchs_manques_demi_saison                : somme des games_missed de ces blessures ;
     - a_eu_blessure_en_cours_demi_saison        : au moins une blessure en cours à l'extraction ;
@@ -456,7 +457,7 @@ def ajouter_blessures_demi_saison(base, blessures, categories_exclues=CATEGORIES
     b = blessures.loc[
         blessures["debut_blessure"].notna()
         & ~blessures["injury_category"].isin(categories_exclues),
-        ["player_id", "debut_blessure", "days_missed", "games_missed",
+        ["player_id", "debut_blessure", "fin_blessure", "days_missed", "games_missed",
          "blessure_en_cours", "injury_category"],
     ]
 
@@ -466,6 +467,14 @@ def ajouter_blessures_demi_saison(base, blessures, categories_exclues=CATEGORIES
         & (paires["debut_blessure"] <= paires["fin"])
     ]
 
+    # Jours calendaires distincts (intervalles fusionnés par demi-saison si chevauchement)
+    blocs_ds = _fusionner_intervalles(dans_ds, groupe="_idx")
+    jours_uniques_ds = (
+        ((blocs_ds["fin_bloc"] - blocs_ds["debut_bloc"]).dt.days + 1)
+        .groupby(blocs_ds["_idx"])
+        .sum()
+    )
+
     g = dans_ds.groupby("_idx")
     principale = (
         dans_ds.sort_values(["_idx", "days_missed", "debut_blessure"], ascending=[True, False, True])
@@ -474,7 +483,7 @@ def ajouter_blessures_demi_saison(base, blessures, categories_exclues=CATEGORIES
     )
     agreg = pd.DataFrame({
         "nb_blessures_demi_saison": g.size(),
-        "jours_blessures_demi_saison": g["days_missed"].sum(),
+        "jours_blessures_demi_saison": jours_uniques_ds,
         "duree_max_blessure_demi_saison": g["days_missed"].max(),
         "matchs_manques_demi_saison": g["games_missed"].sum(),
         "a_eu_blessure_en_cours_demi_saison": g["blessure_en_cours"].any(),
