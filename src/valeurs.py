@@ -94,3 +94,60 @@ def ajouter_valeurs_marchandes(base, market_values):
     assert res["jours_depuis_valeur_debut"].dropna().ge(0).all()
     assert res["nb_maj_valeur"].ge(0).all()
     return res.reset_index(drop=True)
+
+
+def _resoudre_player_id(joueur, profiles):
+    """Résout un identifiant entier ou un nom de joueur via `player_profiles`."""
+    if hasattr(joueur, "__index__") and not isinstance(joueur, bool):
+        return int(joueur)
+    if not isinstance(joueur, str):
+        raise TypeError("`joueur` doit être un player_id (int) ou un nom (str).")
+    if profiles is None:
+        raise ValueError("Passez `profiles` (ou le dict `etude`/`tables`) pour rechercher un joueur par nom.")
+
+    masque = profiles["player_name"].str.contains(joueur, case=False, na=False, regex=False)
+    correspondances = profiles.loc[masque, ["player_id", "player_name"]].drop_duplicates()
+    if correspondances.empty:
+        raise ValueError(f"Aucun joueur trouvé pour {joueur!r}.")
+    if len(correspondances) > 1:
+        exact = correspondances[correspondances["player_name"].str.casefold() == joueur.strip().casefold()]
+        if len(exact) == 1:
+            return int(exact.iloc[0]["player_id"])
+        exemples = ", ".join(f"{r.player_name} ({r.player_id})" for r in correspondances.head(10).itertuples())
+        raise ValueError(f"Plusieurs joueurs correspondent à {joueur!r} : {exemples}")
+    return int(correspondances.iloc[0]["player_id"])
+
+
+def valeurs_joueur(market_values, joueur, profiles=None):
+    """Regroupe chronologiquement toutes les valeurs marchandes d'un seul joueur.
+
+    Paramètres :
+    - market_values : DataFrame `player_market_value` (brut ou nettoyé) ou dictionnaire de tables
+      (`etude`, `propres`, `tables`) contenant `player_market_value` (et optionnellement `player_profiles`) ;
+    - joueur : `player_id` (int) ou nom du joueur (str, si `profiles` est disponible) ;
+    - profiles : DataFrame `player_profiles` optionnel (utile pour rechercher par nom ou ajouter `player_name`).
+    """
+    if isinstance(market_values, dict):
+        if profiles is None and "player_profiles" in market_values:
+            profiles = market_values["player_profiles"]
+        market_values = market_values["player_market_value"]
+
+    pid = _resoudre_player_id(joueur, profiles)
+    col_date = "date_valeur" if "date_valeur" in market_values.columns else "date_unix"
+
+    df = market_values.loc[market_values["player_id"] == pid, ["player_id", col_date, "value"]].copy()
+    if col_date != "date_valeur":
+        df["date_valeur"] = pd.to_datetime(df.pop(col_date), format="%Y-%m-%d", errors="coerce")
+
+    df = df.sort_values("date_valeur").reset_index(drop=True)
+    df["ecart_jours"] = df["date_valeur"].diff().dt.days.astype("Int64")
+    val_prec = df["value"].shift(1)
+    df["variation_valeur"] = (df["value"] - val_prec).astype("Float64")
+    df["variation_valeur_pct"] = (df["variation_valeur"] / val_prec.where(val_prec > 0)).astype("Float64")
+
+    if profiles is not None and "player_name" in profiles.columns:
+        nom = profiles.loc[profiles["player_id"] == pid, "player_name"]
+        df.insert(1, "player_name", nom.iloc[0] if not nom.empty else pd.NA)
+
+    return df
+
