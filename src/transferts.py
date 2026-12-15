@@ -1,12 +1,13 @@
 """
 Intégration de l'historique des transferts (transfer_history) dans la table joueur × demi-saison.
 
-Pour chaque demi-saison [debut, fin], les variables pré-début reposent uniquement
-sur les transferts datés au plus tard à `debut` (<= debut) :
-- nb_transferts_cumul, frais_transferts_cumul : historique cumulé jusqu'à `debut` ;
-- date_dernier_transfert, jours_depuis_dernier_transfert : ancienneté du dernier mouvement ;
-- dernier_type_transfert, en_pret_debut, dernier_frais_transfert : statut au début de la demi-saison ;
-- nb_transferts_demi_saison : nombre de mouvements strictement dans (debut, fin].
+Pour chaque demi-saison [debut, fin] :
+- Compteurs (partition exacte sans perte ni double comptage, y compris les mercatos du 01/01 et 01/07) :
+  - nb_transferts_cumul, frais_transferts_cumul : mouvements STRICTEMENT avant `debut` (< debut) ;
+  - nb_transferts_demi_saison : mouvements pendant [debut, fin] (debut <= transfer_date <= fin).
+- Statut au début de la demi-saison (transfer_date <= debut, cohérent avec `team_id` dans demi_saisons.py) :
+  - date_dernier_transfert, jours_depuis_dernier_transfert : ancienneté du dernier mouvement ;
+  - dernier_type_transfert, en_pret_debut, dernier_frais_transfert : statut d'entrée dans la demi-saison.
 """
 
 import numpy as np
@@ -43,31 +44,28 @@ def ajouter_historique_transferts(base, transfer_history):
 
     gauche = res[["_idx", "player_id", "debut"]].sort_values("debut")
     droite = t.sort_values(["transfer_date", "ordre"])
-    au_debut = pd.merge_asof(
+
+    # 1. Cumuls strictement antérieurs (< debut) : partition exacte avec [debut, fin]
+    avant_debut = pd.merge_asof(
         gauche,
-        droite[
-            [
-                "player_id",
-                "transfer_date",
-                "transfer_type",
-                "transfer_fee",
-                "nb_transferts_cumul",
-                "frais_transferts_cumul",
-            ]
-        ],
+        droite[["player_id", "transfer_date", "nb_transferts_cumul", "frais_transferts_cumul"]],
         left_on="debut",
         right_on="transfer_date",
         by="player_id",
         direction="backward",
-    ).set_index("_idx")[
-        [
-            "nb_transferts_cumul",
-            "frais_transferts_cumul",
-            "transfer_date",
-            "transfer_type",
-            "transfer_fee",
-        ]
-    ].rename(
+        allow_exact_matches=False,
+    ).set_index("_idx")[["nb_transferts_cumul", "frais_transferts_cumul"]]
+
+    # 2. Statut au début de la demi-saison (<= debut) : inclut les arrivées/prêts du 01/01 et 01/07
+    statut_debut = pd.merge_asof(
+        gauche,
+        droite[["player_id", "transfer_date", "transfer_type", "transfer_fee"]],
+        left_on="debut",
+        right_on="transfer_date",
+        by="player_id",
+        direction="backward",
+        allow_exact_matches=True,
+    ).set_index("_idx")[["transfer_date", "transfer_type", "transfer_fee"]].rename(
         columns={
             "transfer_date": "date_dernier_transfert",
             "transfer_type": "dernier_type_transfert",
@@ -75,13 +73,13 @@ def ajouter_historique_transferts(base, transfer_history):
         }
     )
 
-    res = res.join(au_debut, on="_idx")
+    res = res.join(avant_debut, on="_idx").join(statut_debut, on="_idx")
 
-    # Mouvements strictement pendant la demi-saison (debut, fin]
+    # 3. Mouvements pendant la demi-saison [debut, fin] (inclut 1er janvier et 1er juillet)
     paires = res[["_idx", "player_id", "debut", "fin"]].merge(
         t[["player_id", "transfer_date"]], on="player_id", how="inner"
     )
-    dans_fenetre = paires.loc[(paires["transfer_date"] > paires["debut"]) & (paires["transfer_date"] <= paires["fin"])]
+    dans_fenetre = paires.loc[(paires["transfer_date"] >= paires["debut"]) & (paires["transfer_date"] <= paires["fin"])]
     nb_ds = dans_fenetre.groupby("_idx").size()
     res["nb_transferts_demi_saison"] = res["_idx"].map(nb_ds).fillna(0).astype(int)
     res = res.drop(columns="_idx")
